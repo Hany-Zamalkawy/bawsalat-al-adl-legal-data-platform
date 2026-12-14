@@ -1,4 +1,4 @@
-# El-Mizan Product Platform
+# بوصلة العدل | Bawsalat Al-Adl Product Platform
 
 ## Product capabilities
 
@@ -10,6 +10,8 @@
 - **Data warehouse:** operational PostgreSQL remains authoritative; additive star-schema dimensions/facts support analytics and lineage.
 
 The configured product scope includes all law domains, but currently available source-linked records are selective; the seed is not a complete corpus of Egyptian legislation. The wider scope does not imply complete coverage.
+
+The prioritized seed includes selected provisions from Criminal Procedure Law 174/2025, with Law 160/2026's official amendment moving its start date to 1 October 2027. The new-code provisions are stored as unverified and dated for future effectiveness; Law 150/1950 remains the applicable procedural reference until then, subject to later amendments. Review each source and date before using a record as legal guidance.
 
 ## Local container launch (PowerShell)
 

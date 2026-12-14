@@ -1,0 +1,23 @@
+version: 2
+
+sources:
+  - name: operational
+    schema: public
+    description: "Authoritative operational tables for Mizan / Bawsalat Al-Adl legal records."
+    tables:
+      - name: laws
+        description: "Master statutory registry keyed uniquely by (law_number, year)."
+      - name: articles
+        description: "Parsed statutory articles keyed uniquely by (law_id, article_number)."
+      - name: law_versions
+        description: "Immutable content-addressed (SHA-256) article snapshots with temporal validity."
+      - name: law_amendments
+        description: "Directed amendment and implementing-regulation relationships."
+      - name: law_version_chains
+        description: "Documented SCD Type 2 effective-date chains for base statutes and regulations."
+      - name: legal_procedures
+        description: "Source-attributed citizen service pathways subject to editorial verification."
+      - name: data_quality_results
+        description: "Non-destructive data quality and JSONL quarantine audit ledger."
+      - name: scrape_log
+        description: "Airflow and local ingestion execution run statistics."

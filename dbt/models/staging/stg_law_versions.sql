@@ -1,0 +1,22 @@
+select
+    version_id,
+    law_id,
+    nullif(trim(article_number), '') as article_number,
+    version_label,
+    record_id,
+    source_name,
+    source_url,
+    corroborating_source_url,
+    coalesce(nullif(trim(source_tier), ''), 'unclassified') as source_tier,
+    coalesce(nullif(trim(text_status), ''), 'unverified') as text_status,
+    currentness_note,
+    published_on,
+    effective_from,
+    effective_to,
+    retrieved_on,
+    retrieved_at,
+    content,
+    content_sha256,
+    is_verified,
+    created_at
+from {{ source('operational', 'law_versions') }}

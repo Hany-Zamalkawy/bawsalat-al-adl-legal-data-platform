@@ -1,108 +1,122 @@
-"""
-git_manager.py — Automated Git Tracking & Commit Management for the Egyptian Legal Pipeline.
+"""Git repository helper with safety checks against committing secrets or raw dumps."""
 
-Automates:
-  1. Verification of security exclusion rules (.gitignore).
-  2. Automatic staging of version-controlled code and configuration artifacts.
-  3. Structured automated commits after pipeline runs.
-  4. Generating push instructions and status summaries.
-"""
+from __future__ import annotations
 
 import logging
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Optional
+
+from config import BASE_DIR
 
 logger = logging.getLogger("git_manager")
-BASE_DIR = Path(__file__).resolve().parent
+
+_FORBIDDEN_FILENAMES = frozenset({"credentials.json", "gcp_key.json", "token.json"})
+_FORBIDDEN_DIRS = frozenset({"raw_data", "processed_data", "cache", "output"})
+_FORBIDDEN_SUFFIXES = frozenset({".key", ".pem"})
+_ALLOWED_ENV_TEMPLATES = frozenset({".env.example", ".env.local.example"})
+
+
+def _is_sensitive_path(raw_path: str) -> bool:
+    """Return True if a Git status path refers to credentials, active .env, or data dumps."""
+    candidate = raw_path.strip().strip('"')
+    if " -> " in candidate:
+        candidate = candidate.split(" -> ", 1)[1].strip().strip('"')
+
+    path = Path(candidate)
+    name = path.name
+
+    if name in _FORBIDDEN_FILENAMES:
+        return True
+    if path.suffix.lower() in _FORBIDDEN_SUFFIXES:
+        return True
+    if any(part in _FORBIDDEN_DIRS for part in path.parts):
+        return True
+    if (name == ".env" or name.startswith(".env.")) and name not in _ALLOWED_ENV_TEMPLATES:
+        return True
+
+    return False
 
 
 class GitPipelineManager:
-    """
-    Manages Git version control operations directly within pipeline workflows.
-    """
+    """Safely inspect, stage, and commit version-controlled pipeline files."""
 
-    def __init__(self, repo_dir: Path = BASE_DIR):
+    def __init__(self, repo_dir: Path = BASE_DIR) -> None:
         self.repo_dir = repo_dir
 
-    def _run_git(self, args: List[str]) -> subprocess.CompletedProcess:
+    def _run_git(self, args: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["git"] + args,
+            ["git", *args],
             cwd=str(self.repo_dir),
             capture_output=True,
             text=True,
             encoding="utf-8",
+            check=False,
         )
 
     def is_git_repo(self) -> bool:
-        res = self._run_git(["rev-parse", "--is-inside-work-tree"])
-        return res.returncode == 0
+        result = self._run_git(["rev-parse", "--is-inside-work-tree"])
+        return result.returncode == 0
 
     def init_repo(self) -> bool:
-        if not self.is_git_repo():
-            res = self._run_git(["init", "-b", "main"])
-            if res.returncode == 0:
-                logger.info("Initialized Git repository on branch 'main'.")
-                return True
-            else:
-                logger.error("Git init failed: %s", res.stderr)
-                return False
-        return True
+        if self.is_git_repo():
+            return True
+        result = self._run_git(["init", "-b", "main"])
+        if result.returncode == 0:
+            logger.info("Initialized Git repository on branch 'main'.")
+            return True
+        logger.error("Git init failed: %s", result.stderr.strip())
+        return False
 
-    def check_untracked_sensitive_files(self) -> List[str]:
-        """
-        Ensures credentials and raw datasets are NEVER tracked.
-        Allows template files like .env.example and .env.local.example.
-        """
-        res = self._run_git(["status", "--porcelain"])
-        violations = []
-        if res.returncode == 0:
-            for line in res.stdout.splitlines():
-                file_status = line.strip()
-                # Check for credentials
-                if "credentials.json" in file_status or "gcp_key.json" in file_status:
-                    violations.append(file_status)
-                # Check for raw/processed data dumps
-                elif "raw_data" in file_status or "processed_data" in file_status:
-                    violations.append(file_status)
-                # Check for active .env files (excluding .example templates)
-                elif ".env" in file_status and not file_status.endswith(".example"):
-                    violations.append(file_status)
+    def check_untracked_sensitive_files(self) -> list[str]:
+        """Return any status lines referencing credentials, active .env, or data directories."""
+        result = self._run_git(["status", "--porcelain"])
+        if result.returncode != 0:
+            return []
+
+        violations: list[str] = []
+        for line in result.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            path_part = line[3:]
+            if _is_sensitive_path(path_part):
+                violations.append(line.strip())
         return violations
 
     def stage_pipeline_files(self) -> bool:
-        """
-        Stages all allowed code, docs, and configs while respecting .gitignore.
-        """
-        res = self._run_git(["add", "."])
-        return res.returncode == 0
-
-    def commit_changes(self, commit_message: str) -> Optional[str]:
-        """
-        Commits staged files with a structured commit message.
-        """
-        # Check if there are changes to commit
-        status = self._run_git(["status", "--porcelain"])
-        if not status.stdout.strip():
-            logger.info("Git working directory clean. Nothing to commit.")
-            return None
-
-        # Verify no sensitive files leaked into staging
+        """Stage tracked modifications while refusing if sensitive files are exposed."""
         violations = self.check_untracked_sensitive_files()
         if violations:
-            logger.error("Refusing to commit! Sensitive or data files detected: %s", violations)
+            logger.error("Aborted staging due to exposed sensitive paths: %s", violations)
+            return False
+        result = self._run_git(["add", "-u"])
+        return result.returncode == 0
+
+    def commit_changes(self, commit_message: str) -> str | None:
+        """Create a commit from staged changes if the working tree is safe."""
+        status = self._run_git(["status", "--porcelain"])
+        if not status.stdout.strip():
+            logger.info("Git working directory is clean; nothing to commit.")
             return None
 
-        res = self._run_git(["commit", "-m", commit_message])
-        if res.returncode == 0:
-            logger.info("Git commit created: %s", commit_message.splitlines()[0])
+        violations = self.check_untracked_sensitive_files()
+        if violations:
+            logger.error(
+                "Refusing to commit; sensitive or bulk data files detected: %s",
+                violations,
+            )
+            return None
+
+        result = self._run_git(["commit", "-m", commit_message])
+        if result.returncode == 0:
             rev = self._run_git(["rev-parse", "--short", "HEAD"])
-            return rev.stdout.strip()
-        else:
-            logger.warning("Git commit output: %s", res.stdout or res.stderr)
-            return None
+            short_sha = rev.stdout.strip()
+            logger.info("Created Git commit %s: %s", short_sha, commit_message.splitlines()[0])
+            return short_sha
 
-    def get_summary(self) -> Dict[str, str]:
+        logger.warning("Git commit skipped: %s", (result.stdout or result.stderr).strip())
+        return None
+
+    def get_summary(self) -> dict[str, str]:
         branch = self._run_git(["branch", "--show-current"]).stdout.strip()
         last_commit = self._run_git(["log", "-1", "--oneline"]).stdout.strip()
         return {
@@ -112,6 +126,6 @@ class GitPipelineManager:
 
 
 if __name__ == "__main__":
-    gm = GitPipelineManager()
-    gm.init_repo()
-    print("Git Status:", gm.get_summary())
+    manager = GitPipelineManager()
+    manager.init_repo()
+    print("Git Status:", manager.get_summary())

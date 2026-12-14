@@ -1,0 +1,27 @@
+name: 'mizan_warehouse'
+version: '2.0.0'
+config-version: 2
+
+profile: 'mizan_warehouse'
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+models:
+  mizan_warehouse:
+    staging:
+      +schema: wh_staging
+      +materialized: view
+    intermediate:
+      +schema: wh_intermediate
+      +materialized: view
+    marts:
+      +schema: wh_marts
+      +materialized: table

@@ -1,0 +1,13 @@
+mizan_warehouse:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('PG_HOST', 'localhost') }}"
+      port: "{{ env_var('PG_PORT', '5432') | as_number }}"
+      user: "{{ env_var('PG_USER', 'pipeline') }}"
+      password: "{{ env_var('PG_PASSWORD', 'changeme') }}"
+      dbname: "{{ env_var('PG_DB', 'egypt_laws') }}"
+      schema: public
+      threads: 4
+      keepalives_idle: 0

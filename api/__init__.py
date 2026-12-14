@@ -1,1 +1,1 @@
-"""El-Mizan legal intelligence API."""
+"""Mizan / Bawsalat Al-Adl FastAPI Product Service."""

@@ -16,7 +16,7 @@ This file maps the product roadmap to the delivered code. “Implemented” mean
 
 ## Legal data policy
 
-The project scope is all Egyptian law domains, but currently supplied records are selective, not a comprehensive legal corpus. This implementation does not create statutory text, amendment effects, procedures, or effective dates. Unreviewed source records stay unverified, and the assistant will not present them as effective law.
+The project scope is all Egyptian law domains, but currently supplied records are selective, not a comprehensive legal corpus. This implementation does not create statutory text, amendment effects, procedures, or effective dates. Unreviewed source records stay unverified, and the assistant will not present them as effective law. The priority seed now includes selected articles from Law 174/2025 and the consolidated effective-date rule from Law 160/2026; the new code's selected procedural provisions are dated from 1 October 2027 and remain unverified. Law 150/1950 remains the procedural reference until then, subject to subsequent amendments.
 
 ## Next operational steps
 

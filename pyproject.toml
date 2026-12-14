@@ -1,0 +1,41 @@
+[project]
+name = "mizan-egyptian-laws"
+version = "2.0.0"
+description = "Mizan / Bawsalat Al-Adl — End-to-End Egyptian Legal Data Engineering Warehouse (Airflow, dbt, PostgreSQL/pgvector) & Full-Stack Legal Intelligence Platform (FastAPI + React RTL)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "beautifulsoup4>=4.12",
+    "fastapi>=0.115",
+    "httpx>=0.27",
+    "openpyxl>=3.1",
+    "pandas>=2.2",
+    "psycopg2-binary>=2.9",
+    "pydantic>=2.8",
+    "python-dotenv>=1.0",
+    "tenacity>=8.4",
+    "uvicorn[standard]>=0.30",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2",
+    "ruff>=0.8",
+]
+warehouse = [
+    "dbt-postgres>=1.8",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra -q"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 105
+exclude = ["venv", ".venv", "cache", "output", "raw_data", "processed_data", "frontend/node_modules", "frontend/dist", "dbt/target"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]

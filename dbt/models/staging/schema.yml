@@ -1,0 +1,39 @@
+version: 2
+
+models:
+  - name: stg_laws
+    description: "Cleaned statutory registry with natural key (law_number/year) and source flags."
+    columns:
+      - name: law_id
+        tests: [unique, not_null]
+      - name: natural_law_key
+        tests: [unique, not_null]
+      - name: publish_year
+        tests: [not_null]
+  - name: stg_articles
+    description: "Non-empty parsed statutory articles with word and character metrics."
+    columns:
+      - name: article_id
+        tests: [unique, not_null]
+      - name: law_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('stg_laws')
+              field: law_id
+  - name: stg_law_versions
+    description: "Content-addressed article version snapshots with SHA-256 lineage."
+    columns:
+      - name: version_id
+        tests: [unique, not_null]
+      - name: content_sha256
+        tests: [not_null]
+  - name: stg_version_chains
+    description: "Documented SCD2 legislative version chain entries."
+    columns:
+      - name: chain_entry_id
+        tests: [unique, not_null]
+      - name: date_status
+        tests:
+          - accepted_values:
+              values: ['known', 'unknown']

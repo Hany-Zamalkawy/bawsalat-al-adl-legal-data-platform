@@ -1,44 +1,256 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Activity, Bell, BookOpenCheck, GitCompareArrows, Network, Search, Scale, Clock3, FileSearch } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import {
+  Activity,
+  Bell,
+  BookOpenCheck,
+  Clock3,
+  Compass,
+  GitCompareArrows,
+  KeyRound,
+  LayoutDashboard,
+  Menu,
+  Moon,
+  Network,
+  Scale,
+  Search,
+  Sun,
+  X,
+} from 'lucide-react';
+import { apiCall, getRenderedScheme, toggleColorScheme } from './utils/api';
+import OverviewPortal from './views/OverviewPortal';
+import DashboardView from './views/DashboardView';
+import { AssistantView, SearchView } from './views/SearchAndAssistantViews';
+import { CompareView, TimelineView } from './views/CompareAndTimelineViews';
+import {
+  AdminGovernanceView,
+  AnalyticsView,
+  GraphView,
+  ProceduresView,
+  UpdatesView,
+} from './views/GovernanceAndAnalyticsViews';
 
-const API = import.meta.env.VITE_API_BASE || '/api';
-const nav = [
-  ['assistant','المساعد القانوني',Scale], ['search','البحث القانوني',Search], ['compare','مقارنة القوانين',GitCompareArrows],
-  ['timeline','الخط الزمني',Clock3], ['procedures','دليل الإجراءات',BookOpenCheck], ['graph','علاقات التشريعات',Network],
-  ['updates','متابعة التعديلات',Bell], ['analytics','التحليلات والجودة',Activity],
+const NAV_ITEMS = [
+  ['overview', 'البوابة التعريفية', Compass],
+  ['dashboard', 'لوحة المعلومات', LayoutDashboard],
+  ['search', 'البحث القانوني', Search],
+  ['assistant', 'المساعد القانوني', Scale],
+  ['compare', 'مقارنة القوانين', GitCompareArrows],
+  ['timeline', 'الخط الزمني (SCD2)', Clock3],
+  ['procedures', 'دليل الإجراءات', BookOpenCheck],
+  ['graph', 'علاقات التشريعات', Network],
+  ['updates', 'متابعة التعديلات', Bell],
+  ['analytics', 'التحليلات والجودة', Activity],
+  ['admin', 'المراجعة التحريرية', KeyRound],
 ];
 
-async function call(path, options={}) {
-  const response=await fetch(`${API}${path}`,{headers:{'Content-Type':'application/json',...(options.headers||{})},...options});
-  const data=await response.json().catch(()=>({detail:'تعذر قراءة استجابة الخدمة'}));
-  if(!response.ok) throw new Error(data.detail||`HTTP ${response.status}`);
-  return data;
-}
-function Card({children}) { return <section className="card">{children}</section> }
-function Notice({children}) { return children ? <p className="notice">{children}</p> : null }
-function Sources({items=[]}) { return <div className="sources">{items.map((s,i)=><article className="source" key={s.version_id||s.source_url||i}><b>[S{i+1}] {s.title} — قانون {s.law_number}/{s.year}، مادة {s.article_number}</b><p>{s.content}</p>{s.currentness_note&&<Notice>{s.currentness_note}</Notice>}<a href={s.source_url} target="_blank" rel="noreferrer">فتح المصدر</a><small>حالة النص: {s.text_status||'غير مسجلة'} · تاريخ الجمع: {s.retrieved_on||s.retrieved_at||'غير مسجل'} · السريان الموثق: {s.effective_from||'غير محدد'} – {s.effective_to||'مستمر أو غير مسجل'} · {s.is_verified?'متحقق':'غير متحقق'}</small></article>)}</div> }
+export default function App() {
+  const [page, setPage] = useState('dashboard');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [scheme, setScheme] = useState(() =>
+    typeof window !== 'undefined' ? getRenderedScheme() : 'light'
+  );
 
-export default function App(){
-  const [page,setPage]=useState('assistant'),[laws,setLaws]=useState([]),[busy,setBusy]=useState(false),[error,setError]=useState(''),[data,setData]=useState(null);
-  const [query,setQuery]=useState(''),[asOf,setAsOf]=useState(''),[oldId,setOldId]=useState(''),[newId,setNewId]=useState(''),[lawId,setLawId]=useState(''),[subscriber,setSubscriber]=useState(()=>localStorage.getItem('mizan-subscriber')||crypto.randomUUID()),[topic,setTopic]=useState('');
-  useEffect(()=>{localStorage.setItem('mizan-subscriber',subscriber);call('/api/laws?limit=200').then(setLaws).catch(e=>setError(e.message));},[]);
-  const selectedLaw=useMemo(()=>laws.find(x=>x.law_id===lawId),[laws,lawId]);
-  async function run(action){setBusy(true);setError('');setData(null);try{setData(await action())}catch(e){setError(e.message)}finally{setBusy(false)}}
-  function submitQuery(path,body){return run(()=>call(path,{method:'POST',body:JSON.stringify(body)}))}
-  function formQuery(actionLabel='اسأل'){return <form onSubmit={e=>{e.preventDefault();submitQuery('/api/assistant',{query,as_of:asOf||null})}}><label>اكتب سؤالك<textarea value={query} onChange={e=>setQuery(e.target.value)} required minLength="3" placeholder="اكتب سؤالك بالعربية…" /></label><div className="row"><label>اعرف الوضع في تاريخ (اختياري)<input type="date" value={asOf} onChange={e=>setAsOf(e.target.value)} /></label><button disabled={busy}>{busy?'جارٍ البحث…':actionLabel}</button></div></form>}
-  return <div className="app-shell">
-    <header><div className="brand"><div className="brand-mark"><Scale size={22}/></div><div><strong>الميزان</strong><span>فهم التشريعات من مصادرها</span></div></div><div className="api-state"><i/> واجهة المعلومات القانونية</div></header>
-    <div className="layout"><aside><p className="nav-caption">مساحة العمل</p>{nav.map(([id,label,Icon])=><button className={page===id?'nav active':'nav'} onClick={()=>{setPage(id);setData(null);setError('')}} key={id}><Icon size={17}/>{label}</button>)}<div className="aside-note"><b>منهج الميزان</b><p>النصوص والتواريخ تُعرض مع مصادرها. المعلومات الناقصة تظل معلّمة وغير مؤكدة.</p></div></aside>
-    <main><div className="page-head"><div><p className="eyebrow">EL-MIZAN · LEGAL INTELLIGENCE</p><h1>{nav.find(x=>x[0]===page)?.[1]}</h1></div><span className="badge">نسخة تجريبية</span></div>
-      {error&&<div className="error">{error}</div>}
-      {page==='assistant'&&<><Card><div className="card-title"><div><h2>مساعد يستند إلى نصوص موثقة</h2><p>لن يصدر إجابة قانونية مؤكدة دون نسخة موثقة وتاريخ سريان معروف.</p></div><FileSearch/></div>{formQuery()}<Notice>يتطلب توليد الإجابات ضبط OPENAI_API_KEY وLLM_MODEL. دونها سيعرض النظام المصادر فقط. عند تفعيل المزوّد، يُرسل السؤال ومقتطفات موثقة إليه.</Notice></Card>{data&&<><Card><h2>الإجابة</h2><p className="answer">{data.answer||'لم تتوفر إجابة مولّدة. راجع المصادر أدناه أو أضف إعداد المساعد.'}</p><Notice>{data.disclaimer}</Notice><p className="muted">الحالة: {data.status} · طريقة الاسترجاع: {data.retrieval_mode}</p></Card><Sources items={data.sources}/></>}</>}
-      {page==='search'&&<><Card><h2>ابحث في القوانين والمواد</h2><form onSubmit={e=>{e.preventDefault();run(()=>call(`/api/search?q=${encodeURIComponent(query)}${asOf?`&as_of=${asOf}`:''}`))}}><label>عبارة البحث<input value={query} onChange={e=>setQuery(e.target.value)} required minLength="2" /></label><div className="row"><label>تاريخ النفاذ<input type="date" value={asOf} onChange={e=>setAsOf(e.target.value)} /></label><button>بحث</button></div></form></Card>{data&&<><Notice>{data.currentness_warning}</Notice><Sources items={data.results}/></>}</>}
-      {page==='compare'&&<Card><h2>قارن سجلي قانونين</h2><p className="muted">المقارنة نصية بين المواد المتاحة، ولا تحسم أثر التعديل قانونيًا.</p><div className="row"><select value={oldId} onChange={e=>setOldId(e.target.value)}><option value="">اختر القانون الأصلي</option>{laws.map(l=><option key={l.law_id} value={l.law_id}>{l.title} ({l.year})</option>)}</select><select value={newId} onChange={e=>setNewId(e.target.value)}><option value="">اختر القانون المقارن</option>{laws.map(l=><option key={l.law_id} value={l.law_id}>{l.title} ({l.year})</option>)}</select><button disabled={!oldId||!newId} onClick={()=>run(()=>call(`/api/compare?old_law_id=${oldId}&new_law_id=${newId}`))}>قارن</button></div>{data&&<><Notice>{data.warning}</Notice><pre className="result-json">{JSON.stringify(data.article_changes,null,2)}</pre></>}</Card>}
-      {page==='timeline'&&<Card><h2>تطور نصوص القانون</h2><select value={lawId} onChange={e=>setLawId(e.target.value)}><option value="">اختر قانونًا</option>{laws.map(l=><option key={l.law_id} value={l.law_id}>{l.title} ({l.year})</option>)}</select><div className="row"><label>قيّم الحالة بتاريخ<input type="date" value={asOf} onChange={e=>setAsOf(e.target.value)} /></label><button disabled={!lawId} onClick={()=>run(()=>call(`/api/laws/${lawId}/timeline${asOf?`?as_of=${asOf}`:''}`))}>عرض الخط الزمني</button></div>{data&&<><Notice>{data.warning}</Notice><div className="timeline">{data.versions.map(v=><article key={v.version_id}><b>المادة {v.article_number||'—'} · {v.temporal_status}</b><small>نشر {v.published_on||'غير مسجل'} · بدء السريان {v.effective_from||'غير مسجل'} · المصدر: {v.source_url}</small><p>{v.content}</p></article>)}</div></>}</Card>}
-      {page==='procedures'&&<><Card><h2>الإجراءات المنشورة بعد التحقق</h2><form onSubmit={e=>{e.preventDefault();run(()=>call(`/api/procedures${query?`?q=${encodeURIComponent(query)}`:''}`))}}><label>موضوع الإجراء<input value={query} onChange={e=>setQuery(e.target.value)} placeholder="مثال: تجديد رخصة" /></label><button>اعرض الإجراءات الموثقة</button></form></Card>{data&&<><Notice>{data.message}</Notice>{data.procedures?.map(p=><Card key={p.procedure_id}><h3>{p.title}</h3><p>{p.topic} · {p.responsible_authority}</p><ol>{p.steps.map((s,i)=><li key={i}>{s}</li>)}</ol><p>المستندات: {(p.required_documents||[]).join('، ')||'غير مسجلة'}</p><a href={p.source_url} target="_blank" rel="noreferrer">المصدر · تحقق {p.verified_on}</a><Notice>{p.currentness_note}</Notice></Card>)}</>}</>}
-      {page==='graph'&&<Card><h2>علاقات التعديل والإلغاء المسجلة</h2><button onClick={()=>run(()=>call(`/api/graph${lawId?`?law_id=${lawId}`:''}`))}>تحميل خريطة العلاقات</button><Notice>{data?.warning}</Notice>{data&&<><div className="graph-nodes">{data.nodes.map(n=><span key={n.id}>{n.title} ({n.year})</span>)}</div>{data.edges.length?data.edges.map(e=><p key={e.amendment_id} className="edge">{e.old_title} ← {e.change_type} ← {e.new_title} · {e.source_url}</p>):<p className="muted">لا توجد روابط مسجلة بعد.</p>}</>}</Card>}
-      {page==='updates'&&<Card><h2>تابع تعديلات قانون</h2><p className="muted">معرّف المتابع محفوظ في متصفحك فقط؛ لا يُطلب بريد إلكتروني.</p><label>القانون<select value={lawId} onChange={e=>setLawId(e.target.value)}><option value="">اختر قانونًا</option>{laws.map(l=><option key={l.law_id} value={l.law_id}>{l.title} ({l.year})</option>)}</select></label><div className="row"><button disabled={!lawId} onClick={()=>submitQuery('/api/subscriptions',{subscriber_id:subscriber,law_id:lawId})}>متابعة القانون</button><button onClick={()=>run(()=>call(`/api/subscriptions/${subscriber}/notifications`))}>التنبيهات</button></div>{data&&<div className="notifications">{Array.isArray(data)?data.length?data.map(n=><article key={n.notification_id}><b>{n.title} · مادة {n.article_number}</b><p>تاريخ التحديث {n.created_at} · السريان {n.effective_from||'غير موثق'}</p><a href={n.source_url} target="_blank" rel="noreferrer">المصدر</a><button onClick={()=>run(async()=>{await call(`/api/notifications/${n.notification_id}/read?subscriber_id=${subscriber}`,{method:'PATCH'});return call(`/api/subscriptions/${subscriber}/notifications`)})}>تحديد كمقروء</button></article>):<p>لا توجد تنبيهات جديدة.</p>:<pre>{JSON.stringify(data,null,2)}</pre>}</div>}</Card>}
-      {page==='analytics'&&<><Card><div className="card-title"><div><h2>مؤشرات البيانات والتشغيل</h2><p>المقاييس مأخوذة مباشرة من قاعدة البيانات؛ القيم الفارغة تعني أن البيانات لم تُحمّل بعد.</p></div><Activity/></div><button onClick={()=>run(()=>call('/api/analytics'))}>تحديث المؤشرات</button>{data&&<><div className="metrics">{Object.entries(data.metrics).map(([k,v])=><div key={k}><b>{v??'—'}</b><span>{k}</span></div>)}</div><h3>حالة تشغيل الـ Pipeline</h3><pre className="result-json">{JSON.stringify(data.pipeline_runs_by_status,null,2)}</pre><h3>حداثة المصادر</h3><pre className="result-json">{JSON.stringify(data.source_freshness,null,2)}</pre></>}</Card></>}
-      <footer><BookOpenCheck size={16}/> المعلومات مستندة إلى مصادر مسجلة؛ تحقّق من النص الرسمي وتاريخ سريانه قبل الاعتماد عليها.</footer>
-    </main></div></div>
+  const [health, setHealth] = useState(null);
+  const [laws, setLaws] = useState([]);
+  const [analytics, setAnalytics] = useState(null);
+  const [relations, setRelations] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  const [query, setQuery] = useState('');
+  const [asOf, setAsOf] = useState('');
+  const [subscriberId] = useState(() => {
+    try {
+      const existing = localStorage.getItem('mizan-subscriber');
+      if (existing) return existing;
+      const generated = crypto.randomUUID();
+      localStorage.setItem('mizan-subscriber', generated);
+      return generated;
+    } catch {
+      return '00000000-0000-4000-8000-000000000001';
+    }
+  });
+
+  async function refreshPlatformData() {
+    setLoading(true);
+    const results = await Promise.allSettled([
+      apiCall('/api/health'),
+      apiCall('/api/laws?limit=300'),
+      apiCall('/api/analytics'),
+      apiCall('/api/graph?include_unverified=true&limit=100'),
+    ]);
+    if (results[0].status === 'fulfilled') setHealth(results[0].value);
+    else setHealth(null);
+    if (results[1].status === 'fulfilled') setLaws(results[1].value);
+    if (results[2].status === 'fulfilled') setAnalytics(results[2].value);
+    if (results[3].status === 'fulfilled') setRelations(results[3].value);
+    setLoading(false);
+  }
+
+  useEffect(() => {
+    refreshPlatformData();
+    const mql = window.matchMedia('(prefers-color-scheme: dark)');
+    const onSchemeChange = () => setScheme(getRenderedScheme());
+    mql.addEventListener('change', onSchemeChange);
+    return () => mql.removeEventListener('change', onSchemeChange);
+  }, []);
+
+  function navigateTo(targetPage) {
+    setPage(targetPage);
+    setMobileMenuOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function handleQuickSearch(searchQuery, targetDate = '') {
+    setQuery(searchQuery);
+    setAsOf(targetDate);
+    navigateTo('search');
+  }
+
+  const openFlags = analytics?.metrics?.failed_quality_checks;
+
+  return (
+    <div className="app-shell">
+      {/* Top Institutional Bar */}
+      <header className="top-bar">
+        <div className="brand-group">
+          <button
+            type="button"
+            className="icon-btn mobile-toggle"
+            aria-label={mobileMenuOpen ? 'إغلاق القائمة' : 'فتح القائمة'}
+            aria-expanded={mobileMenuOpen}
+            onClick={() => setMobileMenuOpen((v) => !v)}
+          >
+            {mobileMenuOpen ? <X size={18} /> : <Menu size={18} />}
+          </button>
+          <div className="brand-mark" aria-hidden="true">
+            <Scale size={20} />
+          </div>
+          <div className="brand-title">
+            <strong>بوصلة العدل · Mizan</strong>
+            <span>منصة المعلومات وهندسة البيانات القانونية المصرية</span>
+          </div>
+        </div>
+
+        <div className="top-actions">
+          <div className="sync-pill" title="حالة الاتصال بقاعدة البيانات PostgreSQL">
+            <span className={`status-dot ${health?.status === 'ok' ? '' : 'offline'}`} />
+            <span>
+              {health?.status === 'ok'
+                ? 'مستودع PostgreSQL متصل'
+                : 'وضع المعاينة (شغّل الـ API للبيانات الحية)'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setScheme(toggleColorScheme())}
+            aria-label={scheme === 'dark' ? 'التبديل إلى الوضع النهاري' : 'التبديل إلى الوضع الليلي'}
+          >
+            {scheme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            <span>{scheme === 'dark' ? 'نهاري' : 'ليلي'}</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="workspace-body">
+        {/* Right-Side RTL Workspace Navigation Rail */}
+        <aside className={`nav-rail ${mobileMenuOpen ? 'open' : ''}`}>
+          <div>
+            <div className="nav-section-label">مساحة العمل التشريعية</div>
+            <nav aria-label="التنقل الرئيسي">
+              <ul className="nav-list">
+                {NAV_ITEMS.map(([id, label, Icon]) => (
+                  <li key={id}>
+                    <button
+                      type="button"
+                      className="nav-btn"
+                      aria-current={page === id ? 'page' : undefined}
+                      onClick={() => navigateTo(id)}
+                    >
+                      <span className="nav-btn-main">
+                        <Icon size={17} aria-hidden="true" />
+                        <span>{label}</span>
+                      </span>
+                      {id === 'analytics' && Number(openFlags) > 0 && (
+                        <span className="nav-count">{openFlags}</span>
+                      )}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </nav>
+          </div>
+
+          <div className="methodology-box">
+            <strong>منهج بوصلة العدل</strong>
+            <p>
+              النصوص والتواريخ تُعرض مع مصادرها الرسمية وبصمة SHA-256. المعلومات الناقصة تظل معلّمة ولا
+              تُقدّم كحقيقة قانونية نافذة.
+            </p>
+          </div>
+        </aside>
+
+        {/* Fluid Main Canvas */}
+        <main className="main-canvas">
+          {page === 'overview' && (
+            <OverviewPortal
+              analytics={analytics}
+              relations={relations}
+              onQuickSearch={handleQuickSearch}
+              onNavigate={navigateTo}
+            />
+          )}
+          {page === 'dashboard' && (
+            <DashboardView
+              analytics={analytics}
+              relations={relations}
+              loading={loading}
+              onRefresh={refreshPlatformData}
+              query={query}
+              setQuery={setQuery}
+              asOf={asOf}
+              setAsOf={setAsOf}
+              onSearch={handleQuickSearch}
+              onNavigate={navigateTo}
+            />
+          )}
+          {page === 'search' && (
+            <SearchView
+              key={`search-${query}-${asOf}`}
+              initialQuery={query}
+              initialAsOf={asOf}
+              laws={laws}
+            />
+          )}
+          {page === 'assistant' && <AssistantView />}
+          {page === 'compare' && <CompareView laws={laws} />}
+          {page === 'timeline' && <TimelineView laws={laws} />}
+          {page === 'procedures' && <ProceduresView />}
+          {page === 'graph' && <GraphView laws={laws} />}
+          {page === 'updates' && <UpdatesView laws={laws} subscriberId={subscriberId} />}
+          {page === 'analytics' && (
+            <AnalyticsView
+              initialAnalytics={analytics}
+              onRefreshGlobal={refreshPlatformData}
+            />
+          )}
+          {page === 'admin' && <AdminGovernanceView onVerified={refreshPlatformData} />}
+        </main>
+      </div>
+
+      {/* Bottom Institutional Banner */}
+      <footer className="bottom-banner">
+        <div>
+          <strong>بوصلة العدل · Mizan Legal Data Platform</strong>{' '}
+          <span className="muted">
+            | المعلومات مستندة إلى مصادر مسجلة؛ تحقّق من الجريدة الرسمية وتاريخ النفاذ قبل الاعتماد القضائي.
+          </span>
+        </div>
+        <div>
+          <span className="muted">تطوير وهندسة البيانات: </span>
+          <strong>م. مصطفى هاني عزب (Hany-Zamalkawy)</strong>
+        </div>
+      </footer>
+    </div>
+  );
 }

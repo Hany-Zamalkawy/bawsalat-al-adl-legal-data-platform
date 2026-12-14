@@ -1,407 +1,281 @@
-"""
-local_scraper.py — Production Egyptian Legal Scraper, Normalizer, Article Parser & OCR Engine.
+"""Local Manshurat scraper, Gazette PDF/OCR text extractor, quality validator, and dataset exporter."""
 
-Capabilities:
-  1. Arabic Text Normalization (strip tashkeel, unify alef variants, remove tatweel).
-  2. OCR Engine for scanned historical PDFs (pdfplumber + pytesseract fallback).
-  3. Article extraction via enhanced regex (numeric and written ordinals).
-  4. Multi-category traversal and pagination.
-  5. Data quality validations (length assertion, article counts).
-  6. Output formatting to raw_data/ and processed_data/ (JSON, XLSX, CSV).
-"""
+from __future__ import annotations
 
+import importlib.util
 import json
 import logging
-import os
-import random
 import re
-import time
-import unicodedata
-from dataclasses import asdict, dataclass, field
+from collections.abc import Generator
 from datetime import datetime
 from pathlib import Path
-from typing import Generator, List, Optional, Tuple
+from typing import Any
 from urllib.parse import unquote, urljoin
 
 import httpx
 import pandas as pd
-from bs4 import BeautifulSoup
-from tenacity import (
-    before_sleep_log,
-    retry,
-    retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential,
+from bs4 import BeautifulSoup, Tag
+
+from config import LocalPipelineConfig
+from law_data_quality import apply_quality_flags, validate_record
+from models import Article, LawRecord
+from scraper import ScraperSession
+from sources_config import get_category_term_map
+from text_utils import (
+    ArticleParser,
+    fix_visual_order_arabic,
+    normalize_arabic_digits,
+    normalize_arabic_text,
+    parse_arabic_date,
+    sanitize_filename,
 )
-from law_data_quality import apply_quality_flags
 
-# ─── Directory Setup ──────────────────────────────────────────────────────────
-BASE_DIR = Path(__file__).resolve().parent
-RAW_DATA_DIR = BASE_DIR / "raw_data"
-PROCESSED_DATA_DIR = BASE_DIR / "processed_data"
-
-RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
-PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-8s | %(name)s:%(lineno)d | %(message)s",
-)
 logger = logging.getLogger("local_scraper")
 
-BASE_URL = "https://manshurat.org"
+RAW_DATA_DIR: Path = LocalPipelineConfig.RAW_DATA_DIR
+PROCESSED_DATA_DIR: Path = LocalPipelineConfig.PROCESSED_DATA_DIR
+BASE_URL: str = LocalPipelineConfig.MANSHURAT_BASE_URL
+DEFAULT_CATEGORIES: dict[str, int] = get_category_term_map()
 
-# Category taxonomies:
-# 23: قوانين, 7: قرارات رئاسية, 25: لوائح, 24: اتفاقيات دولية, 6: قرارات وزارية
-DEFAULT_CATEGORIES = {
-    "قانون": 23,
-    "قرار رئاسي": 7,
-    "لائحة": 25,
-    "اتفاقية دولية": 24,
-    "قرار وزاري": 6,
-}
-
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0",
-]
+_HTML_PARSER = "lxml" if importlib.util.find_spec("lxml") is not None else "html.parser"
+_MIN_NATIVE_PDF_WORDS = 30
 
 
-# ─── Arabic Normalization ────────────────────────────────────────────────────
-def normalize_arabic_text(text: str, remove_diacritics: bool = True) -> str:
-    """
-    Standardizes Arabic text:
-      - Strips Tashkeel (harakat: fathah, dammah, kasrah, sukun, shaddah, tanween).
-      - Removes Tatweel / Kashida (ـ).
-      - Unifies Alef variants (أ, إ, آ, ٱ -> ا).
-    """
-    if not text:
-        return ""
-
-    # Strip Tatweel
-    text = text.replace("\u0640", "")
-
-    if remove_diacritics:
-        # Arabic diacritics unicode range 064B - 0652
-        arabic_diacritics = re.compile(r"[\u064B-\u0652\u0670]")
-        text = re.sub(arabic_diacritics, "", text)
-
-    # Normalize Alefs
-    text = re.sub("[إأآٱ]", "ا", text)
-
-    # Clean whitespace
-    text = re.sub(r"[ \t]+", " ", text)
-    return text.strip()
-
-
-# ─── Scanned PDF OCR & Text Extraction ────────────────────────────────────────
 class PDFExtractor:
-    """
-    Extracts text from downloaded legal PDFs.
-    Uses native text layer first; if empty (scanned image), falls back to OCR.
-    """
+    """Extract text from legal PDFs using native PDF text (+ visual-order reshaping) and Tesseract OCR fallback."""
 
     @staticmethod
-    def extract_text(pdf_path: Path) -> Tuple[str, bool]:
-        """
-        Returns (extracted_text, is_ocr_used).
-        """
+    def extract_text(
+        pdf_path: Path,
+        enable_ocr: bool | None = None,
+        ocr_language: str | None = None,
+        ocr_max_pages: int | None = None,
+    ) -> tuple[str, bool]:
         if not pdf_path.exists():
             return "", False
 
+        use_ocr = (
+            LocalPipelineConfig.ENABLE_OCR_FALLBACK
+            if enable_ocr is None
+            else enable_ocr
+        )
+        lang = ocr_language or LocalPipelineConfig.OCR_LANGUAGE
+        max_pages = ocr_max_pages or LocalPipelineConfig.OCR_MAX_PAGES
+
         extracted_text = ""
         try:
-            # 1. Native text extraction via pdfplumber
             import pdfplumber
-            with pdfplumber.open(pdf_path) as pdf:
-                pages_text = []
-                for p in pdf.pages:
-                    txt = p.extract_text()
-                    if txt:
-                        pages_text.append(txt)
-                extracted_text = "\n".join(pages_text).strip()
-        except Exception as e:
-            logger.debug("Native PDF extraction warning on %s: %s", pdf_path.name, e)
 
-        # 2. If text layer is substantial, return it
-        if len(extracted_text.split()) > 30:
+            with pdfplumber.open(pdf_path) as pdf:
+                pages_text = [
+                    page_text
+                    for page in pdf.pages
+                    if (page_text := page.extract_text())
+                ]
+                extracted_text = "\n".join(pages_text).strip()
+        except Exception as exc:
+            logger.debug("Native PDF extraction failed on %s: %s", pdf_path.name, exc)
+
+        if extracted_text:
+            extracted_text, _ = fix_visual_order_arabic(extracted_text)
+
+        if len(extracted_text.split()) > _MIN_NATIVE_PDF_WORDS or not use_ocr:
             return extracted_text, False
 
-        # 3. OCR Fallback for scanned historical gazettes
-        logger.info("PDF %s appears scanned or textless. Invoking OCR fallback...", pdf_path.name)
+        logger.info(
+            "PDF %s has insufficient native text; running OCR fallback...",
+            pdf_path.name,
+        )
         try:
+            import fitz
             import pytesseract
             from PIL import Image
-            import fitz
 
-            ocr_pages = []
+            ocr_pages: list[str] = []
             with fitz.open(pdf_path) as document:
-                # Process the first five pages to keep batch OCR bounded.
-                for page in document[:5]:
+                for page in document[:max_pages]:
                     pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
-                    image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-                    recognized_text = pytesseract.image_to_string(
-                        image,
-                        lang=os.getenv("OCR_LANGUAGE", "ara"),
+                    image = Image.frombytes(
+                        "RGB", (pixmap.width, pixmap.height), pixmap.samples
                     )
-                    if recognized_text:
-                        ocr_pages.append(recognized_text)
+                    recognized = pytesseract.image_to_string(image, lang=lang)
+                    if recognized:
+                        ocr_pages.append(recognized)
 
             if ocr_pages:
                 full_ocr_text = "\n".join(ocr_pages).strip()
                 logger.info(
-                    "OCR successful on %s: %d characters recognized.",
-                    pdf_path.name,
+                    "OCR extracted %d characters from %s",
                     len(full_ocr_text),
+                    pdf_path.name,
                 )
                 return full_ocr_text, True
         except Exception as ocr_err:
-            logger.warning("OCR fallback not available or failed on %s: %s", pdf_path.name, ocr_err)
+            logger.warning("OCR fallback unavailable or failed on %s: %s", pdf_path.name, ocr_err)
 
         return extracted_text, False
 
 
-# ─── Data Models ─────────────────────────────────────────────────────────────
-@dataclass
-class Article:
-    article_number: str
-    content: str
+def _extract_inline_metadata(container: Tag) -> tuple[str, int]:
+    """Extract (law_number, year) from Manshurat inline-info metadata blocks."""
+    law_number = ""
+    year = 0
+
+    for info in container.select("div.inline-info"):
+        label_div = info.find("div", class_="label-inline")
+        if not label_div:
+            continue
+
+        label = label_div.get_text(strip=True)
+        raw_val = (
+            info.get_text(separator=" ", strip=True)
+            .replace(label, "", 1)
+            .strip()
+            .lstrip("\u00a0")
+            .strip()
+        )
+        cleaned_val = normalize_arabic_digits(raw_val)
+
+        if ("رقم الوثيقة" in label or "رقم الدعوى" in label) and cleaned_val and not law_number:
+            law_number = cleaned_val
+        elif ("سنة الإصدار" in label or "السنة القضائية" in label) and not year:
+            try:
+                year = int(cleaned_val)
+            except ValueError:
+                continue
+
+    return law_number, year
 
 
-@dataclass
-class LawRecord:
-    law_number: str
-    year: int
-    title: str
-    category: str
-    status: str
-    issue_date: Optional[str]
-    source_url: str
-    pdf_url: Optional[str]
-    local_raw_path: Optional[str]
-    raw_text: str
-    is_ocr: bool = False
-    quality_passed: bool = True
-    quality_issues: List[str] = field(default_factory=list)
-    articles: List[Article] = field(default_factory=list)
-    scraped_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+def _extract_pdf_url(soup: BeautifulSoup, base_url: str) -> str | None:
+    """Locate a direct PDF download link or embedded viewer URL on a Manshurat page."""
+    dl_div = soup.find("div", class_="download-link")
+    if not dl_div:
+        return None
 
-    def to_dict(self) -> dict:
-        d = asdict(self)
-        d["articles"] = [asdict(a) for a in self.articles]
-        return d
+    pdf_anchor = dl_div.find("a", href=re.compile(r"/file/\d+/download"))
+    if pdf_anchor and pdf_anchor.get("href"):
+        return urljoin(base_url, pdf_anchor["href"])
+
+    iframe = soup.find("iframe", class_="gdoc-field")
+    if iframe and iframe.get("src"):
+        match = re.search(r"url=([^&]+)", iframe["src"])
+        if match:
+            return unquote(match.group(1))
+
+    return None
 
 
-# ─── Article Parser ──────────────────────────────────────────────────────────
-class ArticleParser:
-    """
-    Extracts individual legal articles from Arabic text.
-    Handles 'مادة (1)', 'مادة 12 مكرر', 'المادة الأولى', etc.
-    """
-
-    _NUMERIC_RE = re.compile(
-        r"(?:^|\n)\s*(?:مادة|المادة)\s*[\(\[（]?\s*(\d+(?:\s*(?:مكرر|أ|ب))?)\s*[\)\]）]?",
-        re.MULTILINE,
-    )
-
-    _ORDINAL_MAP = {
-        "الأولى": "1", "الأول": "1",
-        "الثانية": "2", "الثاني": "2",
-        "الثالثة": "3", "الثالث": "3",
-        "الرابعة": "4", "الرابع": "4",
-        "الخامسة": "5", "الخامس": "5",
-        "السادسة": "6", "السادس": "6",
-        "السابعة": "7", "السابع": "7",
-        "الثامنة": "8", "الثامن": "8",
-        "التاسعة": "9", "التاسع": "9",
-        "العاشرة": "10", "العاشر": "10",
-    }
-
-    _ORDINAL_RE = re.compile(
-        r"(?:^|\n)\s*(?:المادة|مادة)\s+(" + "|".join(_ORDINAL_MAP.keys()) + r")",
-        re.MULTILINE,
-    )
-
-    @classmethod
-    def parse_articles(cls, text: str) -> List[Article]:
-        if not text:
-            return []
-
-        clean_text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
-        split_points: List[Tuple[int, str]] = []
-
-        for m in cls._NUMERIC_RE.finditer(clean_text):
-            split_points.append((m.start(), m.group(1).strip()))
-
-        for m in cls._ORDINAL_RE.finditer(clean_text):
-            word = m.group(1).strip()
-            num = cls._ORDINAL_MAP.get(word, word)
-            split_points.append((m.start(), num))
-
-        split_points = sorted(set(split_points), key=lambda x: x[0])
-
-        if not split_points:
-            logger.warning("No article boundaries found in document text.")
-            return []
-
-        articles: List[Article] = []
-        for i, (pos, art_num) in enumerate(split_points):
-            end_pos = split_points[i + 1][0] if i + 1 < len(split_points) else len(clean_text)
-            content = clean_text[pos:end_pos].strip()
-            if content:
-                articles.append(Article(article_number=art_num, content=content))
-
-        return articles
-
-
-# ─── Scraper Engine ──────────────────────────────────────────────────────────
 class LocalScraper:
-    def __init__(self, delay_min: float = 1.0, delay_max: float = 2.0):
-        self.delay_min = delay_min
-        self.delay_max = delay_max
-        self.client = httpx.Client(
-            follow_redirects=True,
-            timeout=httpx.Timeout(30.0, connect=15.0),
-            headers={
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "ar,en;q=0.9",
-                "DNT": "1",
-            },
+    """Scrape Manshurat categories, extract/reshape text & articles, and validate quality locally."""
+
+    def __init__(
+        self,
+        delay_min: float = 1.0,
+        delay_max: float = 2.0,
+        raw_data_dir: Path | None = None,
+        base_url: str = BASE_URL,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.raw_data_dir = raw_data_dir or RAW_DATA_DIR
+        self.session = ScraperSession(
+            delay_min=delay_min,
+            delay_max=delay_max,
+            connect_timeout=15.0,
+            read_timeout=30.0,
         )
 
-    def _sleep(self):
-        time.sleep(random.uniform(self.delay_min, self.delay_max))
-
-    @retry(
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError)),
-        stop=stop_after_attempt(4),
-        wait=wait_exponential(multiplier=1.5, min=2, max=20),
-        before_sleep=before_sleep_log(logger, logging.WARNING),
-        reraise=True,
-    )
     def fetch_url(self, url: str) -> httpx.Response:
-        self.client.headers["User-Agent"] = random.choice(USER_AGENTS)
-        self._sleep()
-        resp = self.client.get(url)
-        resp.raise_for_status()
-        return resp
+        return self.session.get(url)
 
-    def download_pdf(self, pdf_url: str, filename_prefix: str) -> Optional[Path]:
+    def download_pdf(self, pdf_url: str, filename_prefix: str) -> Path | None:
         try:
-            safe_name = re.sub(r"[^\w\-.]", "_", f"{filename_prefix}.pdf")
-            target = RAW_DATA_DIR / safe_name
+            self.raw_data_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = f"{sanitize_filename(filename_prefix)}.pdf"
+            target = self.raw_data_dir / safe_name
+
             if target.exists() and target.stat().st_size > 0:
-                logger.info("PDF cached: %s", target.name)
+                logger.info("Using cached PDF: %s", target.name)
                 return target
 
-            resp = self.fetch_url(pdf_url)
-            target.write_bytes(resp.content)
-            logger.info("Downloaded PDF: %s (%d bytes)", target.name, len(resp.content))
+            response = self.fetch_url(pdf_url)
+            target.write_bytes(response.content)
+            logger.info("Downloaded PDF: %s (%d bytes)", target.name, len(response.content))
             return target
-        except Exception as e:
-            logger.warning("PDF download failed (%s): %s", pdf_url, e)
+        except Exception as exc:
+            logger.warning("PDF download failed (%s): %s", pdf_url, exc)
             return None
 
-    def scrape_law_detail(self, stub: dict) -> Optional[LawRecord]:
+    def scrape_law_detail(self, stub: dict[str, Any]) -> LawRecord | None:
         url = stub["detail_url"]
         try:
-            resp = self.fetch_url(url)
-        except Exception as e:
-            logger.error("Detail page fetch error %s: %s", url, e)
+            response = self.fetch_url(url)
+        except Exception as exc:
+            logger.error("Detail page fetch error for %s: %s", url, exc)
             return None
 
-        soup = BeautifulSoup(resp.text, "lxml")
+        soup = BeautifulSoup(response.text, _HTML_PARSER)
 
-        # 1. Title
         title = stub.get("title", "")
-        h2 = soup.find("h2")
-        if h2 and not title:
+        if not title and (h2 := soup.find("h2")):
             title = h2.get_text(strip=True)
 
-        # 2. Extract PDF Link
-        pdf_url = None
-        dl_div = soup.find("div", class_="download-link")
-        if dl_div:
-            pdf_a = dl_div.find("a", href=re.compile(r"/file/\d+/download"))
-            if pdf_a:
-                pdf_url = urljoin(BASE_URL, pdf_a["href"])
-            else:
-                iframe = soup.find("iframe", class_="gdoc-field")
-                if iframe:
-                    src = iframe.get("src", "")
-                    m = re.search(r"url=([^&]+)", src)
-                    if m:
-                        pdf_url = unquote(m.group(1))
+        pdf_url = _extract_pdf_url(soup, self.base_url)
 
-        # 3. Extract Metadata
-        issue_date = None
-        sidebar = soup.find("div", class_="ds-sidebar")
-        if sidebar:
-            txt = sidebar.get_text(separator="\n", strip=True)
-            m = re.search(r"تاريخ إصدار[^\n]*\n(.+?)(?:\n|$)", txt)
-            if m:
-                issue_date = m.group(1).strip()
+        issue_date: str | None = None
+        if sidebar := soup.find("div", class_="ds-sidebar"):
+            sidebar_text = sidebar.get_text(separator="\n", strip=True)
+            match = re.search(r"تاريخ إصدار[^\n]*\n(.+?)(?:\n|$)", sidebar_text)
+            if match:
+                raw_date = match.group(1).strip()
+                issue_date = parse_arabic_date(raw_date) or raw_date
 
-        law_number = stub.get("law_number", "")
-        year = stub.get("year", 0)
+        inline_number, inline_year = _extract_inline_metadata(soup)
+        law_number = stub.get("law_number") or inline_number
+        year = stub.get("year") or inline_year
 
-        for info in soup.select("div.inline-info"):
-            lbl = info.find("div", class_="label-inline")
-            if not lbl:
-                continue
-            label = lbl.get_text(strip=True)
-            val = info.get_text(separator=" ", strip=True).replace(label, "").strip().lstrip("\u00a0").strip()
-            if "رقم الوثيقة" in label or "رقم الدعوى" in label:
-                if val and not law_number:
-                    law_number = val
-            elif "سنة الإصدار" in label or "السنة القضائية" in label:
-                if not year:
-                    try:
-                        year = int(val)
-                    except ValueError:
-                        pass
-
-        # 4. Extract Text & PDF Handling
         raw_text = ""
-        main_div = soup.find("div", class_="ds-main")
-        if main_div:
+        if main_div := soup.find("div", class_="ds-main"):
             for tag in main_div.find_all(["iframe", "script", "style"]):
                 tag.decompose()
             raw_text = main_div.get_text(separator="\n", strip=True)
 
-        filename_prefix = f"{stub.get('category', 'قانون')}_{year or 'unknown'}_{law_number or stub.get('node_id', 'doc')}"
-        local_raw_path = None
+        category = stub.get("category", "قانون")
+        doc_identifier = law_number or stub.get("node_id") or "doc"
+        filename_prefix = sanitize_filename(f"{category}_{year or 'unknown'}_{doc_identifier}")
+
+        local_raw_path: str | None = None
         is_ocr = False
 
         if pdf_url:
             downloaded = self.download_pdf(pdf_url, filename_prefix)
             if downloaded:
                 local_raw_path = str(downloaded)
-                # If page body text is empty, extract from PDF (with OCR fallback)
-                if len(raw_text.split()) < 30:
-                    pdf_extracted, is_ocr = PDFExtractor.extract_text(downloaded)
-                    if pdf_extracted:
-                        raw_text = pdf_extracted
+                if len(raw_text.split()) < _MIN_NATIVE_PDF_WORDS:
+                    pdf_text, is_ocr = PDFExtractor.extract_text(downloaded)
+                    if pdf_text:
+                        raw_text = pdf_text
+
+        raw_text, was_reshaped = fix_visual_order_arabic(raw_text)
 
         if not local_raw_path and raw_text:
-            raw_txt = RAW_DATA_DIR / f"{filename_prefix}.txt"
-            raw_txt.write_text(raw_text, encoding="utf-8")
-            local_raw_path = str(raw_txt)
+            self.raw_data_dir.mkdir(parents=True, exist_ok=True)
+            raw_txt_path = self.raw_data_dir / f"{filename_prefix}.txt"
+            raw_txt_path.write_text(raw_text, encoding="utf-8")
+            local_raw_path = str(raw_txt_path)
 
-        # Normalize text and parse articles
-        norm_text = normalize_arabic_text(raw_text)
-        articles = ArticleParser.parse_articles(raw_text or norm_text)
-
-        # 5. Data Quality Validation
-        word_count = len(norm_text.split()) if norm_text else 0
-        quality_passed = word_count >= 15 or len(articles) > 0
+        normalized_text = normalize_arabic_text(raw_text)
+        articles: list[Article] = ArticleParser.parse(raw_text)
+        word_count = len(normalized_text.split()) if normalized_text else 0
+        quality_passed = (
+            word_count >= LocalPipelineConfig.MIN_LAW_WORD_COUNT or len(articles) > 0
+        )
 
         record = LawRecord(
             law_number=str(law_number or stub.get("node_id", "")),
             year=int(year or datetime.now().year),
             title=title,
-            category=stub.get("category", "قانون"),
+            category=category,
             status="ساري",
             issue_date=issue_date,
             source_url=url,
@@ -409,54 +283,47 @@ class LocalScraper:
             local_raw_path=local_raw_path,
             raw_text=raw_text,
             is_ocr=is_ocr,
+            was_reshaped=was_reshaped,
             quality_passed=quality_passed,
             articles=articles,
         )
+        issues = validate_record(record)
+        if issues:
+            record.quality_passed = False
+            record.quality_issues = issues
         return record
 
-    def scrape_stubs(self, category_name: str, term_id: int, max_pages: int = 1) -> Generator[dict, None, None]:
+    def scrape_stubs(
+        self,
+        category_name: str,
+        term_id: int,
+        max_pages: int = 1,
+    ) -> Generator[dict[str, Any], None, None]:
         for page in range(max_pages):
-            url = f"{BASE_URL}/taxonomy/term/{term_id}?page={page}"
+            url = f"{self.base_url}/taxonomy/term/{term_id}?page={page}"
             logger.info("Browsing %s (page %d)...", category_name, page)
             try:
-                resp = self.fetch_url(url)
-            except Exception as e:
-                logger.error("Category page error %s: %s", url, e)
+                response = self.fetch_url(url)
+            except Exception as exc:
+                logger.error("Category listing fetch failed (%s): %s", url, exc)
                 break
 
-            soup = BeautifulSoup(resp.text, "lxml")
+            soup = BeautifulSoup(response.text, _HTML_PARSER)
             items = soup.select("div.nodes-list-item")
             if not items:
                 break
 
             for item in items:
                 h2 = item.find("h2")
-                if not h2:
-                    continue
-                a = h2.find("a")
-                if not a:
+                anchor = h2.find("a") if h2 else None
+                if not anchor or not anchor.get("href"):
                     continue
 
-                title = a.get_text(strip=True)
-                detail_url = urljoin(BASE_URL, a.get("href", ""))
-                node_m = re.search(r"/node/(\d+)", detail_url)
-                node_id = node_m.group(1) if node_m else ""
-
-                law_number = ""
-                year = 0
-                for info in item.select("div.inline-info"):
-                    lbl = info.find("div", class_="label-inline")
-                    if not lbl:
-                        continue
-                    label = lbl.get_text(strip=True)
-                    val = info.get_text(separator=" ", strip=True).replace(label, "").strip().lstrip("\u00a0").strip()
-                    if "رقم الوثيقة" in label or "رقم الدعوى" in label:
-                        law_number = val
-                    elif "سنة الإصدار" in label or "السنة القضائية" in label:
-                        try:
-                            year = int(val)
-                        except ValueError:
-                            pass
+                title = anchor.get_text(strip=True)
+                detail_url = urljoin(self.base_url, anchor["href"])
+                node_match = re.search(r"/node/(\d+)", detail_url)
+                node_id = node_match.group(1) if node_match else ""
+                law_number, year = _extract_inline_metadata(item)
 
                 yield {
                     "node_id": node_id,
@@ -470,56 +337,75 @@ class LocalScraper:
             if not soup.find("li", class_="pager-next"):
                 break
 
-    def close(self):
-        self.client.close()
+    def close(self) -> None:
+        self.session.close()
+
+    def __enter__(self) -> LocalScraper:
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
 
 
-# ─── Dataset Exporter ─────────────────────────────────────────────────────────
-def save_processed_datasets(records: List[LawRecord]) -> dict:
+def save_processed_datasets(
+    records: list[LawRecord],
+    output_dir: Path | None = None,
+) -> dict[str, Path]:
+    """Validate, deduplicate, and export structured law/article records to JSON, Excel, and CSV."""
     if not records:
-        logger.warning("No records to export.")
+        logger.warning("No records available to export.")
         return {}
 
+    validated_records = apply_quality_flags(records)
+
+    target_dir = output_dir or PROCESSED_DATA_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    json_path = PROCESSED_DATA_DIR / f"laws_structured_{timestamp}.json"
-    excel_path = PROCESSED_DATA_DIR / "egyptian_laws_dataset.xlsx"
-    csv_path = PROCESSED_DATA_DIR / f"laws_summary_{timestamp}.csv"
+    json_path = target_dir / f"laws_structured_{timestamp}.json"
+    excel_path = target_dir / "egyptian_laws_dataset.xlsx"
+    csv_path = target_dir / f"laws_summary_{timestamp}.csv"
 
-    # 1. JSON
-    data_dicts = [r.to_dict() for r in records]
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(data_dicts, f, ensure_ascii=False, indent=2)
+    data_dicts = [record.to_dict() for record in validated_records]
+    json_path.write_text(
+        json.dumps(data_dicts, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
-    # 2. Excel & CSV
-    laws_rows = []
-    articles_rows = []
+    laws_rows: list[dict[str, Any]] = []
+    articles_rows: list[dict[str, Any]] = []
 
-    for r in records:
-        laws_rows.append({
-            "law_number": r.law_number,
-            "year": r.year,
-            "title": r.title,
-            "category": r.category,
-            "status": r.status,
-            "issue_date": r.issue_date,
-            "source_url": r.source_url,
-            "pdf_url": r.pdf_url,
-            "local_raw_path": r.local_raw_path,
-            "article_count": len(r.articles),
-            "is_ocr": r.is_ocr,
-            "quality_passed": r.quality_passed,
-            "scraped_at": r.scraped_at,
-        })
-
-        for art in r.articles:
-            articles_rows.append({
-                "law_number": r.law_number,
-                "year": r.year,
-                "law_title": r.title,
-                "category": r.category,
-                "article_number": art.article_number,
-                "article_content": art.content,
-            })
+    for record in validated_records:
+        laws_rows.append(
+            {
+                "law_number": record.law_number,
+                "year": record.year,
+                "title": record.title,
+                "category": record.category,
+                "status": record.status,
+                "issue_date": record.issue_date,
+                "source_url": record.source_url,
+                "pdf_url": record.pdf_url,
+                "local_raw_path": record.local_raw_path,
+                "article_count": len(record.articles),
+                "is_ocr": record.is_ocr,
+                "was_reshaped": record.was_reshaped,
+                "quality_passed": record.quality_passed,
+                "quality_issues": ",".join(record.quality_issues),
+                "scraped_at": record.scraped_at,
+            }
+        )
+        for article in record.articles:
+            articles_rows.append(
+                {
+                    "law_number": record.law_number,
+                    "year": record.year,
+                    "law_title": record.title,
+                    "category": record.category,
+                    "article_number": article.article_number,
+                    "article_content": article.content,
+                }
+            )
 
     df_laws = pd.DataFrame(laws_rows)
     df_articles = pd.DataFrame(articles_rows)
@@ -530,7 +416,12 @@ def save_processed_datasets(records: List[LawRecord]) -> dict:
 
     df_laws.to_csv(csv_path, index=False, encoding="utf-8-sig")
 
-    logger.info("Structured datasets written: %s, %s, %s", json_path.name, excel_path.name, csv_path.name)
+    logger.info(
+        "Exported datasets: %s, %s, %s",
+        json_path.name,
+        excel_path.name,
+        csv_path.name,
+    )
     return {
         "json": json_path,
         "excel": excel_path,
@@ -538,25 +429,27 @@ def save_processed_datasets(records: List[LawRecord]) -> dict:
     }
 
 
-def run_local_scraping(limit_per_category: int = 5, max_pages: int = 1) -> Tuple[List[LawRecord], dict]:
-    scraper = LocalScraper()
-    records: List[LawRecord] = []
+def run_local_scraping(
+    limit_per_category: int = LocalPipelineConfig.LIMIT_PER_CATEGORY,
+    max_pages: int = LocalPipelineConfig.MAX_PAGES,
+    categories: dict[str, int] | None = None,
+) -> tuple[list[LawRecord], dict[str, Path]]:
+    """Traverse configured Manshurat categories and write deduplicated processed datasets locally."""
+    active_categories = categories or DEFAULT_CATEGORIES
+    records: list[LawRecord] = []
 
-    try:
-        for cat_name, term_id in DEFAULT_CATEGORIES.items():
+    with LocalScraper() as scraper:
+        for category_name, term_id in active_categories.items():
             count = 0
-            for stub in scraper.scrape_stubs(cat_name, term_id, max_pages=max_pages):
-                logger.info("Parsing [%s]: %s", stub["category"], stub["title"][:45])
-                law = scraper.scrape_law_detail(stub)
-                if law:
-                    records.append(law)
+            for stub in scraper.scrape_stubs(category_name, term_id, max_pages=max_pages):
+                logger.info("Scraping [%s]: %s", stub["category"], stub["title"][:60])
+                record = scraper.scrape_law_detail(stub)
+                if record is not None:
+                    records.append(record)
                     count += 1
                 if count >= limit_per_category:
                     break
-    finally:
-        scraper.close()
 
-    records = apply_quality_flags(records)
-    saved_files = save_processed_datasets(records)
-    return records, saved_files
-
+    cleaned_records = apply_quality_flags(records)
+    saved_files = save_processed_datasets(cleaned_records)
+    return cleaned_records, saved_files

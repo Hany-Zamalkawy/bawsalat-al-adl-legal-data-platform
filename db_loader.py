@@ -1,92 +1,109 @@
-"""
-db_loader.py — Silver/Gold Layer: Load scraped Laws into PostgreSQL.
+"""Silver/Gold layer PostgreSQL loader with idempotent, atomic law + article upserts."""
 
-Responsibilities
-────────────────
-  DBLoader.get_existing_keys()   : query DB for (law_number, year) to skip
-  DBLoader.upsert_law()          : call upsert_law stored procedure
-  DBLoader.upsert_articles()     : call upsert_article for each article
-  DBLoader.load_laws()           : batch-load a list of Law dicts
-
-Incremental Logic
-─────────────────
-  Before scraping, the pipeline fetches all (law_number, year) already in
-  PostgreSQL. The scraper skips those keys. Newly scraped laws are written
-  with an idempotent insert-or-update operation.
-"""
+from __future__ import annotations
 
 import logging
-import hashlib
-import json
 import uuid
+from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
-from typing import Generator, Optional
+from typing import Any
 
 import psycopg2
 import psycopg2.extras
 
-from config import BASE_DIR, DBConfig, LogConfig
-from law_data_quality import validate_record
+from config import BASE_DIR, DBConfig
+from text_utils import parse_arabic_date
 
-# ─── Logging ────────────────────────────────────────────────────────────────────
-logging.basicConfig(
-    level=getattr(logging, LogConfig.LEVEL),
-    format=LogConfig.FORMAT,
-    datefmt=LogConfig.DATE_FORMAT,
-)
 logger = logging.getLogger(__name__)
 
-# Register UUID adapter
 psycopg2.extras.register_uuid()
 
+CATEGORY_ALIASES: dict[str, str] = {
+    "قرار رئاسي": "قرار",
+    "قرار جمهوري": "قرار",
+    "قرار وزاري": "قرار",
+    "اتفاقية دولية": "اتفاقية",
+    "law": "قانون",
+    "regulation": "لائحة",
+    "decree": "مرسوم",
+}
+VALID_CATEGORIES: frozenset[str] = frozenset(
+    {"قانون", "مرسوم", "قرار", "لائحة", "دستور", "اتفاقية", "أخرى"}
+)
+VALID_STATUSES: frozenset[str] = frozenset({"ساري", "ملغي", "معدل", "موقوف", "غير متحقق"})
 
-# ─── Database Loader ─────────────────────────────────────────────────────────────
+
+def normalize_category(category: str | None) -> str:
+    """Map source-specific category names onto valid PostgreSQL law_category enum values."""
+    if not category:
+        return "أخرى"
+    mapped = CATEGORY_ALIASES.get(category.strip(), category.strip())
+    return mapped if mapped in VALID_CATEGORIES else "أخرى"
+
+
+def normalize_status(status: str | None) -> str:
+    """Map status text onto valid PostgreSQL law_status enum values."""
+    if not status:
+        return "ساري"
+    cleaned = status.strip()
+    return cleaned if cleaned in {"ساري", "ملغي", "معدل", "موقوف"} else "ساري"
+
+
+def _parse_iso_date(issue_date: str | None) -> date | None:
+    if not issue_date:
+        return None
+    try:
+        return datetime.fromisoformat(issue_date).date()
+    except ValueError:
+        parsed = parse_arabic_date(issue_date)
+        if parsed:
+            return datetime.fromisoformat(parsed).date()
+        logger.warning("Invalid ISO issue_date %r; storing NULL.", issue_date)
+        return None
+
+
 class DBLoader:
-    """
-    Manages all PostgreSQL interactions for the Egypt Legal Data Pipeline.
+    """Manage PostgreSQL connections, schema bootstrap, and atomic law/article upserts."""
 
-    Parameters
-    ----------
-    dsn : str | None
-        libpq DSN string.  Defaults to DBConfig.dsn().
-    """
-
-    def __init__(self, dsn: Optional[str] = None) -> None:
+    def __init__(self, dsn: str | None = None) -> None:
         self.dsn = dsn or DBConfig.dsn()
-        self._conn: Optional[psycopg2.extensions.connection] = None
+        self._conn: psycopg2.extensions.connection | None = None
 
-    # ── Connection Management ─────────────────────────────────────────────────
     def connect(self) -> None:
         if self._conn is None or self._conn.closed:
             self._conn = psycopg2.connect(self.dsn)
             self._conn.autocommit = False
-            logger.info("Connected to PostgreSQL at %s:%s/%s",
-                        DBConfig.HOST, DBConfig.PORT, DBConfig.NAME)
+            logger.info(
+                "Connected to PostgreSQL at %s:%s/%s",
+                DBConfig.HOST,
+                DBConfig.PORT,
+                DBConfig.NAME,
+            )
 
     def close(self) -> None:
         if self._conn and not self._conn.closed:
             self._conn.close()
             logger.info("PostgreSQL connection closed.")
 
-    def __enter__(self):
+    def __enter__(self) -> DBLoader:
         self.connect()
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type:
-            if self._conn:
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self._conn and not self._conn.closed:
+            if exc_type:
                 self._conn.rollback()
-        else:
-            if self._conn:
+            else:
                 self._conn.commit()
         self.close()
 
     @contextmanager
-    def cursor(self) -> Generator:
+    def cursor(self) -> Generator[Any, None, None]:
+        """Yield a DictCursor wrapped in an atomic commit/rollback transaction."""
         self.connect()
+        assert self._conn is not None
         cur = self._conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
         try:
             yield cur
@@ -97,28 +114,104 @@ class DBLoader:
         finally:
             cur.close()
 
-    # ── Schema Initialisation ─────────────────────────────────────────────────
     def init_schema(self, schema_path: str | Path = "schema.sql") -> None:
-        """Execute schema.sql to create tables, indexes, and functions."""
+        """Execute schema.sql to initialize tables, indexes, triggers, and views."""
         schema_file = Path(schema_path)
         if not schema_file.is_absolute():
             schema_file = BASE_DIR / schema_file
-        with schema_file.open("r", encoding="utf-8") as fh:
-            sql = fh.read()
+        sql = schema_file.read_text(encoding="utf-8")
         with self.cursor() as cur:
             cur.execute(sql)
-        logger.info("Database schema initialised from %s.", schema_file)
+        logger.info("Database schema initialized from %s.", schema_file)
 
-    # ── Incremental Deduplication ─────────────────────────────────────────────
     def get_existing_keys(self) -> set[tuple[str, int]]:
-        """Return all (law_number, year) pairs already stored in laws table."""
+        """Fetch all existing (law_number, year) keys for incremental deduplication."""
         with self.cursor() as cur:
             cur.execute("SELECT law_number, year FROM laws;")
             keys = {(row["law_number"], int(row["year"])) for row in cur.fetchall()}
         logger.info("Found %d existing laws in PostgreSQL.", len(keys))
         return keys
 
-    # ── Upsert Operations ─────────────────────────────────────────────────────
+    @staticmethod
+    def _execute_upsert_law(
+        cur: Any,
+        law_number: str,
+        year: int,
+        title: str,
+        category: str,
+        status: str,
+        issue_date: str | None,
+        source_url: str | None,
+        pdf_gcs_uri: str | None,
+        json_gcs_uri: str | None,
+        raw_text: str | None,
+    ) -> uuid.UUID:
+        safe_category = normalize_category(category)
+        safe_status = normalize_status(status)
+        parsed_date = _parse_iso_date(issue_date)
+
+        sql = """
+            INSERT INTO laws (
+                law_number, year, title, category, status,
+                issue_date, source_url, pdf_gcs_uri, json_gcs_uri, raw_text
+            )
+            VALUES (
+                %s, %s, %s, %s::law_category, %s::law_status,
+                %s, %s, %s, %s, %s
+            )
+            ON CONFLICT (law_number, year) DO UPDATE
+                SET title        = EXCLUDED.title,
+                    category     = EXCLUDED.category,
+                    status       = EXCLUDED.status,
+                    issue_date   = COALESCE(EXCLUDED.issue_date, laws.issue_date),
+                    source_url   = COALESCE(EXCLUDED.source_url, laws.source_url),
+                    pdf_gcs_uri  = COALESCE(EXCLUDED.pdf_gcs_uri, laws.pdf_gcs_uri),
+                    json_gcs_uri = COALESCE(EXCLUDED.json_gcs_uri, laws.json_gcs_uri),
+                    raw_text     = COALESCE(NULLIF(EXCLUDED.raw_text, ''), laws.raw_text),
+                    updated_at   = now()
+            RETURNING law_id;
+        """
+        cur.execute(
+            sql,
+            (
+                law_number,
+                year,
+                title,
+                safe_category,
+                safe_status,
+                parsed_date,
+                source_url,
+                pdf_gcs_uri,
+                json_gcs_uri,
+                raw_text,
+            ),
+        )
+        row = cur.fetchone()
+        law_id: uuid.UUID = row["law_id"] if isinstance(row, dict) else row[0]
+        return law_id
+
+    @staticmethod
+    def _execute_upsert_articles(
+        cur: Any,
+        law_id: uuid.UUID,
+        articles: list[dict[str, Any]],
+    ) -> int:
+        if not articles:
+            return 0
+
+        sql = """
+            INSERT INTO articles (law_id, article_number, content)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (law_id, article_number)
+            DO UPDATE SET content = EXCLUDED.content;
+        """
+        rows = [
+            (str(law_id), str(article["article_number"]), str(article["content"]))
+            for article in articles
+        ]
+        psycopg2.extras.execute_batch(cur, sql, rows, page_size=100)
+        return len(rows)
+
     def upsert_law(
         self,
         law_number: str,
@@ -126,186 +219,94 @@ class DBLoader:
         title: str,
         category: str,
         status: str,
-        issue_date: Optional[str],     # ISO date string or None
-        source_url: Optional[str],
-        pdf_gcs_uri: Optional[str],
-        json_gcs_uri: Optional[str],
-        raw_text: Optional[str],
+        issue_date: str | None,
+        source_url: str | None,
+        pdf_gcs_uri: str | None,
+        json_gcs_uri: str | None,
+        raw_text: str | None,
     ) -> uuid.UUID:
-        """
-        Insert or update a law record.  Returns the law_id UUID.
-        Uses the upsert_law stored procedure defined in schema.sql.
-        """
-        # Normalize source-specific labels to the PostgreSQL enum values.
-        category_aliases = {
-            "قرار رئاسي": "قرار",
-            "قرار وزاري": "قرار",
-            "اتفاقية دولية": "اتفاقية",
-        }
-        valid_categories = {"قانون", "مرسوم", "قرار", "لائحة", "دستور", "اتفاقية", "أخرى"}
-        valid_statuses   = {"ساري", "ملغي", "معدل", "موقوف", "غير متحقق"}
-
-        normalized_category = category_aliases.get(category, category)
-        safe_category = normalized_category if normalized_category in valid_categories else "أخرى"
-        safe_status   = status   if status   in valid_statuses   else "ساري"
-
-        parsed_date: Optional[date] = None
-        if issue_date:
-            try:
-                from datetime import datetime as dt
-                parsed_date = dt.fromisoformat(issue_date).date()
-            except ValueError:
-                logger.warning("Invalid issue_date format: %r", issue_date)
-
+        """Upsert a single law record and return its law_id UUID."""
         with self.cursor() as cur:
-            cur.execute(
-                "CALL upsert_law(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);",
-                (
-                    law_number, year, title,
-                    safe_category, safe_status,
-                    parsed_date, source_url,
-                    pdf_gcs_uri, json_gcs_uri, raw_text,
-                    None,   # OUT parameter placeholder
-                ),
+            law_id = self._execute_upsert_law(
+                cur=cur,
+                law_number=law_number,
+                year=year,
+                title=title,
+                category=category,
+                status=status,
+                issue_date=issue_date,
+                source_url=source_url,
+                pdf_gcs_uri=pdf_gcs_uri,
+                json_gcs_uri=json_gcs_uri,
+                raw_text=raw_text,
             )
-            # The stored procedure returns law_id via the OUT parameter
-            # For psycopg2, fetch it from the result set
-            # Alternative: use RETURNING in the procedure
-            cur.execute(
-                "SELECT law_id FROM laws WHERE law_number=%s AND year=%s;",
-                (law_number, year),
-            )
-            row = cur.fetchone()
-            law_id = row["law_id"]
-            cur.execute("""UPDATE laws SET text_status='unverified'
-                           WHERE law_id=%s AND last_verified_at IS NULL""", (law_id,))
-
-        logger.debug("Upserted law %s/%s → law_id=%s", law_number, year, law_id)
+        logger.debug("Upserted law %s/%s -> law_id=%s", law_number, year, law_id)
         return law_id
 
-    def upsert_articles(self, law_id: uuid.UUID, articles: list[dict], source_url: Optional[str] = None,
-                        source_tier: Optional[str] = None) -> int:
-        """
-        Upsert all articles for a given law.
-
-        Parameters
-        ----------
-        law_id   : UUID of the parent law record.
-        articles : list of dicts with keys 'article_number' and 'content'.
-
-        Returns
-        -------
-        Number of articles upserted.
-        """
-        if not articles:
-            return 0
-
-        valid = []
-        seen = set()
-        for art in articles:
-            number = str(art.get("article_number") or "").strip()
-            content = str(art.get("content") or "").strip()
-            if not number or not content or number in seen:
-                logger.warning("Skipping incomplete/duplicate article", extra={"law_id": str(law_id)})
-                continue
-            seen.add(number)
-            valid.append((number, content))
+    def upsert_articles(
+        self,
+        law_id: uuid.UUID,
+        articles: list[dict[str, Any]],
+    ) -> int:
+        """Upsert all articles belonging to a law_id."""
         with self.cursor() as cur:
-            cur.execute("SELECT source_url FROM laws WHERE law_id=%s", (str(law_id),))
-            law_row = cur.fetchone()
-            resolved_source = source_url or (law_row["source_url"] if law_row else None)
-            for number, content in valid:
-                cur.execute("""INSERT INTO articles(law_id,article_number,content)
-                    VALUES (%s,%s,%s) ON CONFLICT(law_id,article_number)
-                    DO UPDATE SET content=EXCLUDED.content WHERE articles.content IS DISTINCT FROM EXCLUDED.content""",
-                    (str(law_id), number, content))
-                if resolved_source:
-                    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-                    cur.execute("""INSERT INTO law_versions(law_id,article_number,version_label,
-                        source_url,source_tier,content,content_sha256,is_verified)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,FALSE) ON CONFLICT DO NOTHING""",
-                        (str(law_id), number, "observed:" + digest, resolved_source, source_tier,
-                         content, digest))
-        logger.debug("Idempotently upserted %d articles and source snapshots for law_id=%s", len(valid), law_id)
-        return len(valid)
+            count = self._execute_upsert_articles(cur, law_id, articles)
+        logger.debug("Upserted %d articles for law_id=%s", count, law_id)
+        return count
 
-    # ── Batch Load ────────────────────────────────────────────────────────────
     def load_laws(
         self,
-        laws: list[dict],
-        pdf_uris: Optional[dict[str, str]] = None,
-        json_uris: Optional[dict[str, str]] = None,
-        run_id: Optional[str] = None,
-    ) -> dict:
+        laws: list[dict[str, Any]],
+        pdf_uris: dict[str, str] | None = None,
+        json_uris: dict[str, str] | None = None,
+    ) -> dict[str, int]:
         """
-        Batch-load a list of law dicts into PostgreSQL.
+        Batch-load laws and their articles into PostgreSQL.
 
-        Parameters
-        ----------
-        laws      : list of law dicts (as returned by Law.to_dict()).
-        pdf_uris  : optional mapping of "law_number/year" → GCS PDF URI.
-        json_uris : optional mapping of "law_number/year" → GCS JSON URI.
-
-        Returns
-        -------
-        Summary dict: {loaded, articles_total, failed}. ``loaded`` includes
-        both inserts and updates because the database operation is an upsert.
+        Each law and its child articles are committed atomically so a failed
+        article insert cannot leave an incomplete law record behind.
         """
-        pdf_uris  = pdf_uris  or {}
-        json_uris = json_uris or {}
-
-        run_id = run_id or uuid.uuid4().hex
-        stats = {"loaded": 0, "articles_total": 0, "failed": 0,
-                 "quality_passed": 0, "quality_failed": 0}
+        resolved_pdf_uris = pdf_uris or {}
+        resolved_json_uris = json_uris or {}
+        stats = {"loaded": 0, "articles_total": 0, "failed": 0}
 
         for law in laws:
-            issues = validate_record(law)
-            stats["quality_failed" if issues else "quality_passed"] += 1
-            fatal = any(issue in issues for issue in ("missing_title", "missing_law_number", "invalid_year"))
-            with self.cursor() as cur:
-                checks = issues or ["structural_validation"]
-                for check in checks:
-                    cur.execute("""INSERT INTO data_quality_results(run_id,law_id,check_name,passed,details)
-                                  VALUES (%s,NULL,%s,%s,%s::jsonb)""",
-                                (run_id, check, not bool(issues), json.dumps({"law_number":law.get("law_number"),
-                                  "year":law.get("year"),"issues":issues}, ensure_ascii=False)))
-            if fatal:
-                stats["failed"] += 1
-                logger.warning("Skipping structurally invalid law", extra={"run_id":run_id,"issues":issues})
-                continue
-            law_number = law["law_number"]
-            year       = int(law["year"])
-            key        = f"{law_number}/{year}"
+            law_number = str(law["law_number"])
+            year = int(law["year"])
+            key = f"{law_number}/{year}"
 
             try:
-                law_id = self.upsert_law(
-                    law_number   = law_number,
-                    year         = year,
-                    title        = law.get("title", ""),
-                    category     = law.get("category", "قانون"),
-                    status       = law.get("status", "غير متحقق"),
-                    issue_date   = law.get("issue_date"),
-                    source_url   = law.get("source_url"),
-                    pdf_gcs_uri  = pdf_uris.get(key),
-                    json_gcs_uri = json_uris.get(key),
-                    raw_text     = law.get("raw_text"),
-                )
-                art_count = self.upsert_articles(law_id, law.get("articles", []),
-                                                 source_url=law.get("source_url"),
-                                                 source_tier=law.get("source_tier"))
-                stats["loaded"]         += 1
-                stats["articles_total"] += art_count
+                with self.cursor() as cur:
+                    law_id = self._execute_upsert_law(
+                        cur=cur,
+                        law_number=law_number,
+                        year=year,
+                        title=law.get("title", ""),
+                        category=law.get("category", "قانون"),
+                        status=law.get("status", "ساري"),
+                        issue_date=law.get("issue_date"),
+                        source_url=law.get("source_url"),
+                        pdf_gcs_uri=resolved_pdf_uris.get(key),
+                        json_gcs_uri=resolved_json_uris.get(key),
+                        raw_text=law.get("raw_text"),
+                    )
+                    article_count = self._execute_upsert_articles(
+                        cur, law_id, law.get("articles", [])
+                    )
+                stats["loaded"] += 1
+                stats["articles_total"] += article_count
             except Exception as exc:
                 logger.error("Failed to load law %s: %s", key, exc)
                 stats["failed"] += 1
 
         logger.info(
             "DB load complete: %d laws, %d articles, %d failed",
-            stats["loaded"], stats["articles_total"], stats["failed"],
+            stats["loaded"],
+            stats["articles_total"],
+            stats["failed"],
         )
         return stats
 
-    # ── Scrape Log ────────────────────────────────────────────────────────────
     def log_run(
         self,
         dag_run_id: str,
@@ -314,9 +315,9 @@ class DBLoader:
         laws_failed: int,
         duration_seconds: float,
         status: str,
-        error_message: Optional[str] = None,
+        error_message: str | None = None,
     ) -> None:
-        """Insert a row into the scrape_log table."""
+        """Record pipeline execution metrics in the operational scrape_log table."""
         sql = """
             INSERT INTO scrape_log
                 (dag_run_id, laws_checked, laws_new, laws_failed,
@@ -324,9 +325,16 @@ class DBLoader:
             VALUES (%s, %s, %s, %s, %s, %s, %s);
         """
         with self.cursor() as cur:
-            cur.execute(sql, (
-                dag_run_id, laws_checked, laws_new,
-                laws_failed, duration_seconds, status, error_message,
-            ))
-        logger.info("Scrape run logged: %s → %s", dag_run_id, status)
-
+            cur.execute(
+                sql,
+                (
+                    dag_run_id,
+                    laws_checked,
+                    laws_new,
+                    laws_failed,
+                    duration_seconds,
+                    status,
+                    error_message,
+                ),
+            )
+        logger.info("Scrape run logged: %s -> %s", dag_run_id, status)

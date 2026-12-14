@@ -1,36 +1,40 @@
-"""
-alerts.py — Real-time notification and alerting module for the Egyptian Legal Data Pipeline.
-Supports Telegram and Slack webhooks with graceful fallbacks and silent no-op when unconfigured.
-"""
+"""Pipeline notification module supporting Telegram and Slack webhooks via httpx."""
+
+from __future__ import annotations
 
 import logging
 import os
 from html import escape
-from typing import Optional
-import requests
+
+import httpx
 
 logger = logging.getLogger("alerts")
 
 
 class AlertManager:
-    """
-    Handles pipeline event notifications (Telegram / Slack).
-    If tokens are not set, alerts log cleanly to the local logger without failing the pipeline.
-    """
+    """Send pipeline run notifications to Telegram and/or Slack when configured."""
 
     def __init__(
         self,
-        telegram_token: Optional[str] = None,
-        telegram_chat_id: Optional[str] = None,
-        slack_webhook_url: Optional[str] = None,
-    ):
-        self.telegram_token = telegram_token or os.getenv("TELEGRAM_BOT_TOKEN")
-        self.telegram_chat_id = telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID")
-        self.slack_webhook_url = slack_webhook_url or os.getenv("SLACK_WEBHOOK_URL")
+        telegram_token: str | None = None,
+        telegram_chat_id: str | None = None,
+        slack_webhook_url: str | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        self.telegram_token = (
+            telegram_token if telegram_token is not None else os.getenv("TELEGRAM_BOT_TOKEN")
+        )
+        self.telegram_chat_id = (
+            telegram_chat_id if telegram_chat_id is not None else os.getenv("TELEGRAM_CHAT_ID")
+        )
+        self.slack_webhook_url = (
+            slack_webhook_url if slack_webhook_url is not None else os.getenv("SLACK_WEBHOOK_URL")
+        )
+        self.timeout = timeout
 
     def send_telegram(self, message: str) -> bool:
         if not self.telegram_token or not self.telegram_chat_id:
-            logger.debug("Telegram credentials not configured. Skipping alert.")
+            logger.debug("Telegram credentials not configured; skipping notification.")
             return False
 
         url = f"https://api.telegram.org/bot{self.telegram_token}/sendMessage"
@@ -41,25 +45,42 @@ class AlertManager:
             "disable_web_page_preview": True,
         }
         try:
-            resp = requests.post(url, json=payload, timeout=10)
-            if resp.status_code == 200:
-                logger.info("Telegram notification sent successfully.")
+            response = httpx.post(url, json=payload, timeout=self.timeout)
+            if response.status_code == 200:
+                logger.info("Telegram notification sent.")
                 return True
-            else:
-                logger.warning("Telegram alert failed (%d): %s", resp.status_code, resp.text)
-                return False
-        except requests.RequestException as e:
-            logger.warning("Telegram notification exception: %s", e)
+            logger.warning(
+                "Telegram alert failed (%d): %s",
+                response.status_code,
+                response.text,
+            )
+            return False
+        except httpx.HTTPError as exc:
+            logger.warning("Telegram notification error: %s", exc)
             return False
 
     def send_slack(self, message: str) -> bool:
         if not self.slack_webhook_url:
+            logger.debug("Slack webhook not configured; skipping notification.")
             return False
+
         try:
-            resp = requests.post(self.slack_webhook_url, json={"text": message}, timeout=10)
-            return resp.status_code == 200
-        except requests.RequestException as e:
-            logger.warning("Slack notification exception: %s", e)
+            response = httpx.post(
+                self.slack_webhook_url,
+                json={"text": message},
+                timeout=self.timeout,
+            )
+            if response.status_code == 200:
+                logger.info("Slack notification sent.")
+                return True
+            logger.warning(
+                "Slack alert failed (%d): %s",
+                response.status_code,
+                response.text,
+            )
+            return False
+        except httpx.HTTPError as exc:
+            logger.warning("Slack notification error: %s", exc)
             return False
 
     def notify_success(
@@ -70,7 +91,7 @@ class AlertManager:
         rejected_count: int = 0,
     ) -> None:
         telegram_message = (
-            f"✅ <b>Egyptian Legal Pipeline Success</b>\n"
+            "<b>Egyptian Legal Pipeline — Completed</b>\n"
             f"• <b>Laws Processed:</b> {processed_count}\n"
             f"• <b>Records Rejected:</b> {rejected_count}\n"
             f"• <b>Files Synced to Drive:</b> {synced_count}\n"
@@ -83,35 +104,36 @@ class AlertManager:
             f"Files synced to Drive: {synced_count}\n"
             f"Execution time: {runtime_sec:.1f}s"
         )
-        logger.info("Pipeline completed: %s", slack_message.replace("\n", " | "))
+        logger.info("Pipeline summary: %s", slack_message.replace("\n", " | "))
         self.send_telegram(telegram_message)
         self.send_slack(slack_message)
 
-    def notify_failure(self, error_message: str, stage: str = "Pipeline Execution") -> None:
+    def notify_failure(
+        self,
+        error_message: str,
+        stage: str = "Pipeline Execution",
+    ) -> None:
         safe_stage = escape(stage)
         safe_error = escape(error_message)
         telegram_message = (
-            f"🚨 <b>Egyptian Legal Pipeline Alert — Failure</b>\n"
+            "<b>Egyptian Legal Pipeline — Failure</b>\n"
             f"• <b>Stage:</b> {safe_stage}\n"
             f"• <b>Error:</b> <code>{safe_error}</code>\n"
-            f"• <b>Action:</b> Review logs immediately."
+            "• <b>Action:</b> Review pipeline logs."
         )
         slack_message = (
             "Egyptian Legal Pipeline — failed\n"
             f"Stage: {stage}\n"
             f"Error: {error_message}\n"
-            "Action: Review logs."
+            "Action: Review pipeline logs."
         )
         logger.error("Pipeline failed at %s: %s", stage, error_message)
         self.send_telegram(telegram_message)
         self.send_slack(slack_message)
 
 
-# Module-level helper
-_global_alerter = AlertManager()
-
-
-def send_alert(message: str):
-    _global_alerter.send_telegram(message)
-    _global_alerter.send_slack(message)
-
+def send_alert(message: str) -> None:
+    """Send an ad-hoc plain alert through configured notification channels."""
+    alerter = AlertManager()
+    alerter.send_telegram(escape(message))
+    alerter.send_slack(message)

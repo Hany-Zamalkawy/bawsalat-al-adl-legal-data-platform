@@ -104,7 +104,7 @@ python main.py --limit 3 --skip-upload
 ### هيكل المخرجات المحلية:
 - `./raw_data/` : يحتوي على ملفات الـ PDF الأصلية وملفات النصوص الخام.
 - `./processed_data/` :
-  - `laws_and_articles_YYYYMMDD_HHMMSS.xlsx` : مصنف Excel منظم يحتوي على ورقتين (ورقة للقوانين وورقة للمواد).
+  - `egyptian_laws_dataset.xlsx` : مصنف Excel منظم يحتوي على ورقتين (ورقة `Laws` للقوانين وورقة `Articles` للمواد).
   - `laws_structured_YYYYMMDD_HHMMSS.json` : ملف JSON متكامل مهيكل لجميع القوانين والمواد.
   - `laws_summary_YYYYMMDD_HHMMSS.csv` : ملف CSV ملخص.
 
@@ -132,10 +132,10 @@ Register-ScheduledTask -TaskName "EgyptLawsDailyIngestion" -Action $Action -Trig
 4. اختر **Daily** وحدد التوقيت المناسب (مثلاً 03:00:00 AM).
 5. في خطوة Action اختر **Start a program**:
    - **Program/script**: مسار `python.exe` داخل البيئة الافتراضية، مثلاً:
-     `D:\Hany_Zamlkawy\study\Interships\DEPI\Technical Seasions\Final Project\ميزان\venv\Scripts\python.exe`
+     `C:\Projects\mizan-egyptian-laws-pipeline\venv\Scripts\python.exe`
    - **Add arguments**: `main.py --limit 10`
    - **Start in**: مسار مجلد المشروع:
-     `D:\Hany_Zamlkawy\study\Interships\DEPI\Technical Seasions\Final Project\ميزان`
+     `C:\Projects\mizan-egyptian-laws-pipeline`
 6. اضغط Finish.
 
 ---

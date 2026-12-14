@@ -6,7 +6,7 @@ services:
       POSTGRES_USER: ${PG_USER:-pipeline}
       POSTGRES_PASSWORD: ${PG_PASSWORD:?Set PG_PASSWORD in your .env before starting PostgreSQL}
     ports:
-      - "${PG_PORT:-5432}:5432"
+      - "127.0.0.1:${PG_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
@@ -14,7 +14,7 @@ services:
       test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-pipeline} -d ${PG_DB:-egypt_laws}"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 6
 
   api:
     build:
@@ -27,18 +27,25 @@ services:
       PG_USER: ${PG_USER:-pipeline}
       PG_PASSWORD: ${PG_PASSWORD:?Set PG_PASSWORD in .env before starting}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      API_RATE_LIMIT_PER_MINUTE: ${API_RATE_LIMIT_PER_MINUTE:-120}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
       LLM_MODEL: ${LLM_MODEL:-}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost:5173}
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     depends_on:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health', timeout=3)"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health', timeout=3)",
+        ]
       interval: 20s
       timeout: 5s
       retries: 5
@@ -53,6 +60,25 @@ services:
     depends_on:
       api:
         condition: service_healthy
+
+  # Optional dbt Warehouse Builder & Contract Test Runner:
+  # Run via: docker compose --profile warehouse run --rm dbt
+  dbt:
+    profiles: ["warehouse"]
+    image: ghcr.io/dbt-labs/dbt-postgres:1.8.2
+    working_dir: /usr/app/dbt
+    volumes:
+      - ./dbt:/usr/app/dbt
+    environment:
+      PG_HOST: postgres
+      PG_PORT: 5432
+      PG_DB: ${PG_DB:-egypt_laws}
+      PG_USER: ${PG_USER:-pipeline}
+      PG_PASSWORD: ${PG_PASSWORD:?Set PG_PASSWORD in .env before starting}
+    depends_on:
+      api:
+        condition: service_healthy
+    entrypoint: ["dbt", "build", "--project-dir", "/usr/app/dbt", "--profiles-dir", "/usr/app/dbt"]
 
 volumes:
   postgres_data:

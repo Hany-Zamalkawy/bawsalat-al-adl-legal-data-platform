@@ -1,36 +1,65 @@
-name: pipeline-and-platform-ci
+name: Mizan Legal Data Platform CI
 
 on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
 
 jobs:
-  python:
+  python-data-and-api:
+    name: Python Lint, Data Contracts & API Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: pip install -r requirements_api.txt
-      - run: python -m unittest discover -s tests -v
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-  frontend:
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements_local.txt -r requirements_api.txt pyyaml
+
+      - name: Lint with Ruff
+        run: ruff check config.py models.py text_utils.py law_data_quality.py db_loader.py main.py pipeline api tests
+
+      - name: Validate dbt YAML contracts
+        run: |
+          python -c "
+          import pathlib, yaml
+          for yml in pathlib.Path('dbt').rglob('*.yml'):
+              data = yaml.safe_load(yml.read_text(encoding='utf-8'))
+              assert data, f'Empty dbt config: {yml}'
+          print('dbt YAML contracts validated successfully.')
+          "
+
+      - name: Run Pytest suite (Data Engineering + SCD2 + FastAPI)
+        run: pytest -v
+
+  frontend-build:
+    name: React Stitch RTL Frontend Build
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: npm install
-      - run: npm run build
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-  compose-config:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: PG_PASSWORD=ci-only docker compose config --quiet
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build production RTL bundle
+        run: npm run build

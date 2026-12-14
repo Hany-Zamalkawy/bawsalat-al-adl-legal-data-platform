@@ -152,7 +152,7 @@ if [[ -n "${REPO_URL}" ]]; then
     cp -r "${PIPELINE_DIR}/repo/"* "${PIPELINE_DIR}/"
 else
     warn "REPO_URL not set. Copy your pipeline files manually to ${PIPELINE_DIR}/"
-    warn "Required files: config.py scraper.py gcp_storage.py db_loader.py schema.sql"
+    warn "Required files: config.py models.py text_utils.py scraper.py gcp_storage.py db_loader.py schema.sql"
     warn "                dags/egypt_laws_dag.py requirements.txt gcp_key.json"
 fi
 
@@ -198,8 +198,7 @@ pip install "apache-airflow==${AIRFLOW_VERSION}" --constraint "${CONSTRAINT_URL}
 
 # Install project dependencies (minus airflow — already installed)
 pip install \
-    httpx[http2] \
-    requests \
+    "httpx[http2]" \
     beautifulsoup4 \
     lxml \
     playwright \
@@ -209,11 +208,8 @@ pip install \
     Pillow \
     google-cloud-storage \
     psycopg2-binary \
-    SQLAlchemy \
     python-dotenv \
     tenacity \
-    fake-useragent \
-    tqdm \
     pandas \
     openpyxl \
     --quiet
